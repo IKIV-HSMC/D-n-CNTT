@@ -21,6 +21,11 @@ class GoogleCredentialRequest(BaseModel):
     credential: str = Field(min_length=1, max_length=8192)
 
 
+class AuthConfigResponse(BaseModel):
+    google_client_id: str
+    google_enabled: bool
+
+
 class UserResponse(BaseModel):
     id: UUID4
     email: str

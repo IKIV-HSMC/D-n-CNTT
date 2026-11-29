@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { BookOpen, CheckCircle2, Download, GitBranch, Loader2, Save, Sparkles } from 'lucide-react';
-import { MindmapResult } from '@/lib/types';
-import { flashcardsApi } from '@/lib/api';
+import { MindmapNode, MindmapResult } from '@/lib/types';
+import { flashcardsApi, mindmapApi } from '@/lib/api';
 import { MindmapVisual } from '@/components/mindmap/MindmapVisual';
 import { MermaidMindmap } from '@/components/mindmap/MermaidMindmap';
 import { FlashcardQuiz } from '@/components/mindmap/FlashcardQuiz';
@@ -32,6 +32,21 @@ export function GuestResultPanel({
   const [view, setView] = useState<'visual' | 'mermaid'>('visual');
   const [ankiLoading, setAnkiLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nodesState, setNodesState] = useState<MindmapNode[]>(result.mindmap?.nodes ?? []);
+
+  useEffect(() => {
+    setNodesState(result.mindmap?.nodes ?? []);
+  }, [result]);
+
+  const handleNodesChange = (updatedNodes: MindmapNode[]) => {
+    setNodesState(updatedNodes);
+    if (result.mindmap) {
+      result.mindmap.nodes = updatedNodes;
+    }
+    if (savedDocumentId && canExport) {
+      void mindmapApi.updateNodes(savedDocumentId, updatedNodes).catch(() => {});
+    }
+  };
 
   const downloadAnki = async () => {
     if (!canExport) {
@@ -68,7 +83,7 @@ export function GuestResultPanel({
     }
   };
 
-  const nodeCount = result.mindmap?.nodes?.length ?? 0;
+  const nodeCount = nodesState.length;
   const cardCount = result.flashcards?.length ?? 0;
 
   return (
@@ -137,7 +152,7 @@ export function GuestResultPanel({
               </button>
             )}
           </div>
-          <div className="h-[560px] min-h-[360px]">
+          <div className="min-h-[360px]">
             {view === 'mermaid' && result.mermaid ? (
               <MermaidMindmap
                 source={result.mermaid}
@@ -147,10 +162,11 @@ export function GuestResultPanel({
               />
             ) : (
               <MindmapVisual
-                nodes={result.mindmap?.nodes ?? []}
+                nodes={nodesState}
                 filename={filename}
                 canExport={canExport}
                 onExportBlocked={() => onAuthRequired('Đăng nhập hoặc đăng ký để tải sơ đồ mindmap.')}
+                onNodesChange={handleNodesChange}
               />
             )}
           </div>
@@ -159,7 +175,7 @@ export function GuestResultPanel({
         <div className="p-4 sm:p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <p className="flex items-center gap-2 text-sm text-slate-400">
-              <BookOpen size={15} /> Trả lời câu hỏi rồi lật thẻ để kiểm tra.
+              <BookOpen size={15} /> Chọn đáp án A, B, C, D hoặc lật thẻ để kiểm tra kiến thức.
             </p>
             <button
               type="button"
@@ -173,7 +189,7 @@ export function GuestResultPanel({
             </button>
           </div>
           {error && <p role="alert" className="mb-4 text-sm text-rose-300">{error}</p>}
-          <FlashcardQuiz cards={result.flashcards} nodes={result.mindmap?.nodes ?? []} />
+          <FlashcardQuiz cards={result.flashcards} nodes={nodesState} />
         </div>
       )}
 

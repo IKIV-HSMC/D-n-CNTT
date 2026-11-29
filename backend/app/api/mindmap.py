@@ -35,6 +35,7 @@ from app.models.processing_run import ProcessingRun
 from app.models.user import User
 from app.schemas.document import ErrorResponse
 from app.schemas.flashcard import ProcessingRunResponse
+from app.schemas.mindmap_save import MindmapGraphSave
 from app.services.ai_pipeline import AIServiceError, build_mermaid
 from app.core.config import settings
 from app.services.file_validator import FileTooLargeError, InvalidFileError, validate_and_read
@@ -304,6 +305,54 @@ async def get_mindmap(
 
     data = json.loads(mindmap_data)
     data["document_id"] = str(document_id)
+    return data
+
+
+# ── PUT /{id} – Cập nhật các nhánh Mindmap sau khi người dùng chỉnh sửa ───────
+
+@router.put(
+    "/{document_id}",
+    summary="Cập nhật các nhánh Mindmap đã chỉnh sửa",
+    responses={
+        404: {"model": ErrorResponse},
+        400: {"model": ErrorResponse},
+    },
+)
+async def update_mindmap_nodes(
+    document_id: uuid.UUID,
+    payload: MindmapGraphSave,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Lưu lại danh sách các node mindmap sau khi người dùng chỉnh sửa trên giao diện."""
+    doc = await _get_or_404(db, document_id, user.id)
+    existing_raw = getattr(doc, "mindmap_data", None)
+    data: dict[str, Any] = json.loads(existing_raw) if existing_raw else {}
+
+    normalized_nodes = [n.model_dump() for n in payload.nodes]
+    root_title = normalized_nodes[0]["label"] if normalized_nodes else Path(doc.original_filename).stem
+    data["mindmap"] = {"nodes": normalized_nodes}
+    data["mermaid"] = build_mermaid(root_title, normalized_nodes)
+    data["reactflow"] = _mindmap_to_reactflow({"nodes": normalized_nodes})
+    data["document_id"] = str(document_id)
+
+    doc.mindmap_data = json.dumps(data, ensure_ascii=False)
+
+    latest_run_res = await db.execute(
+        select(ProcessingRun)
+        .where(
+            ProcessingRun.document_id == document_id,
+            ProcessingRun.user_id == user.id,
+            ProcessingRun.status == "completed",
+        )
+        .order_by(ProcessingRun.created_at.desc())
+        .limit(1)
+    )
+    latest_run = latest_run_res.scalar_one_or_none()
+    if latest_run is not None:
+        latest_run.result_data = json.dumps(data, ensure_ascii=False)
+
+    await db.commit()
     return data
 
 

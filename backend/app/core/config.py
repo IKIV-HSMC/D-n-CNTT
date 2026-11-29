@@ -1,10 +1,18 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pathlib import Path
 from typing import List
-import json
+
+from pydantic import model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+_BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=(str(_ROOT_ENV), str(_BACKEND_ENV), ".env"),
+        extra="ignore",
+    )
 
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://postgres:changeme@localhost:5432/docmind"
@@ -18,9 +26,48 @@ class Settings(BaseSettings):
     AUTH_SESSION_TTL_DAYS: int = 7
     AUTH_COOKIE_SECURE: bool = False
     GOOGLE_CLIENT_ID: str = ""
+    NEXT_PUBLIC_GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLOCK_SKEW_SECONDS: int = 300
 
     # CORS – lưu dưới dạng JSON string trong .env, parse thành list
-    CORS_ORIGINS: List[str] = ["http://localhost:3000"]
+    CORS_ORIGINS: List[str] = [
+        "http://localhost:3000",
+        "http://localhost:8080",
+        "http://localhost:80",
+        "http://localhost",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:8080",
+        "http://127.0.0.1:80",
+        "http://127.0.0.1",
+    ]
+
+    @model_validator(mode="after")
+    def _normalize_auth_and_cors(self) -> "Settings":
+        client_id = (self.GOOGLE_CLIENT_ID or self.NEXT_PUBLIC_GOOGLE_CLIENT_ID or "").strip().strip("\"'")
+        self.GOOGLE_CLIENT_ID = client_id
+        default_local_origins = [
+            "http://localhost:3000",
+            "http://localhost:8080",
+            "http://localhost:80",
+            "http://localhost",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1",
+        ]
+        merged = list(dict.fromkeys([*self.CORS_ORIGINS, *default_local_origins]))
+        self.CORS_ORIGINS = merged
+
+        ollama_host = (self.OLLAMA_HOST or "").strip().strip("\"'")
+        if not ollama_host:
+            ollama_host = "http://host.docker.internal:11434" if Path("/.dockerenv").exists() else "http://127.0.0.1:11434"
+        elif not ollama_host.startswith(("http://", "https://")):
+            ollama_host = f"http://{ollama_host}"
+        if "://0.0.0.0" in ollama_host:
+            replacement_host = "host.docker.internal" if Path("/.dockerenv").exists() else "127.0.0.1"
+            ollama_host = ollama_host.replace("://0.0.0.0", f"://{replacement_host}", 1)
+        self.OLLAMA_HOST = ollama_host
+        return self
 
     # ── Ollama / AI model ─────────────────────────────────────────────────────
     # Host nơi Ollama đang chạy (mặc định local)

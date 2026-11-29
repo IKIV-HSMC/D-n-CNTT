@@ -276,7 +276,7 @@ def guess_title(text: str, fallback: str) -> str:
 def generate(doc: dict | str, title: str | None = None) -> dict:
     if isinstance(doc, str):
         doc = {"extracted_text": doc}
-    text = doc.get("extracted_text", "")
+    text = re.sub(r"\[?\bSlide\s*\d+\]?\s*[:\-–.]?\s*", "", doc.get("extracted_text", ""), flags=re.IGNORECASE)
     if doc.get("sections"):
         secs = sections_from_json_sections(doc["sections"])
     else:

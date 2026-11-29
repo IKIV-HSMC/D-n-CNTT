@@ -75,8 +75,8 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
     prs = Presentation(io.BytesIO(content))
     slides_text: list[str] = []
 
-    for i, slide in enumerate(prs.slides, start=1):
-        slide_parts: list[str] = [f"[Slide {i}]"]
+    for slide in prs.slides:
+        slide_parts: list[str] = []
 
         # Text từ các shape
         for shape in slide.shapes:
@@ -84,7 +84,9 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
                 for para in shape.text_frame.paragraphs:
                     text = para.text.strip()
                     if text:
-                        slide_parts.append(text)
+                        text = re.sub(r"^\s*\[?\bSlide\s*\d+\]?\s*[:\-–.]?\s*", "", text, flags=re.IGNORECASE).strip()
+                        if text:
+                            slide_parts.append(text)
 
         # Ghi chú (notes)
         if slide.has_notes_slide:
@@ -94,7 +96,8 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
                 if notes:
                     slide_parts.append(f"[Ghi chú]: {notes}")
 
-        slides_text.append("\n".join(slide_parts))
+        if slide_parts:
+            slides_text.append("\n".join(slide_parts))
 
     full_text = "\n\n".join(slides_text)
     return _normalize(full_text), len(prs.slides)

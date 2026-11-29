@@ -82,7 +82,7 @@ function TreeNode({
         )}
         <span className={colorClass}>{node.label}</span>
         {node.description && (
-          <span className="text-[11px] text-slate-500 leading-snug ml-1 italic truncate max-w-[320px]">
+          <span className="text-xs text-slate-400 leading-relaxed ml-1">
             — {node.description}
           </span>
         )}
@@ -265,7 +265,7 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/60 backdrop-blur-sm z-40 animate-fade-in" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-full max-w-5xl h-[88vh] flex flex-col glass-card shadow-2xl animate-slide-up">
+        <Dialog.Content className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[96vw] max-w-7xl h-[92vh] flex flex-col glass-card shadow-2xl animate-slide-up">
 
           {/* Header */}
           <div className="flex items-start justify-between p-6 border-b border-[rgba(90,108,240,0.15)]">
@@ -540,6 +540,16 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
                       <MindmapVisual
                         nodes={result.mindmap?.nodes ?? []}
                         filename={document?.original_filename}
+                        onNodesChange={(updatedNodes) => {
+                          setResult((prev) =>
+                            prev ? { ...prev, mindmap: { nodes: updatedNodes } } : prev
+                          );
+                          if (document?.id) {
+                            void mindmapApi.updateNodes(document.id, updatedNodes).then((updatedResult) => {
+                              setResult((prev) => (prev ? { ...prev, ...updatedResult } : updatedResult));
+                            }).catch(() => {});
+                          }
+                        }}
                       />
                     ) : viewMode === 'tree' ? (
                       <div className="rounded-xl border border-[rgba(90,108,240,0.12)] bg-surface-800/40 p-4">

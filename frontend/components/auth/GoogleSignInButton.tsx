@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Script from 'next/script';
 import { Loader2 } from 'lucide-react';
+import { authApi } from '@/lib/api';
 
 interface GoogleCredentialResponse {
   credential?: string;
@@ -38,12 +39,15 @@ interface GoogleSignInButtonProps {
   onSuccess: (credential: string) => Promise<void>;
 }
 
-const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? '';
+const BUILD_GOOGLE_CLIENT_ID = (process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? '').trim();
 
 export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
   const buttonContainer = useRef<HTMLDivElement>(null);
   const onSuccessRef = useRef(onSuccess);
-  const initialized = useRef(false);
+  const renderedForClientId = useRef<string | null>(null);
+  const [clientId, setClientId] = useState<string>(BUILD_GOOGLE_CLIENT_ID);
+  const [configChecked, setConfigChecked] = useState<boolean>(Boolean(BUILD_GOOGLE_CLIENT_ID));
+  const [scriptReady, setScriptReady] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -51,13 +55,45 @@ export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
     onSuccessRef.current = onSuccess;
   }, [onSuccess]);
 
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.google?.accounts?.id) {
+      setScriptReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (clientId) {
+      setConfigChecked(true);
+      return;
+    }
+    let active = true;
+    authApi
+      .config()
+      .then((cfg) => {
+        if (!active) return;
+        if (cfg.google_client_id) {
+          setClientId(cfg.google_client_id.trim());
+        }
+      })
+      .catch(() => {
+        // Ignore config fetch failure; fallback message will be shown
+      })
+      .finally(() => {
+        if (active) setConfigChecked(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [clientId]);
+
   const initializeButton = useCallback(() => {
-    const google = window.google;
+    const google = typeof window !== 'undefined' ? window.google : undefined;
     const container = buttonContainer.current;
-    if (!GOOGLE_CLIENT_ID || !google || !container || initialized.current) return;
+    if (!clientId || !google?.accounts?.id || !container) return;
+    if (renderedForClientId.current === clientId && container.childElementCount > 0) return;
 
     google.accounts.id.initialize({
-      client_id: GOOGLE_CLIENT_ID,
+      client_id: clientId,
       callback: async ({ credential }) => {
         if (!credential) {
           setError('Google không trả về thông tin đăng nhập. Vui lòng thử lại.');
@@ -75,19 +111,28 @@ export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
         }
       },
     });
+    const measuredWidth = Math.floor(container.getBoundingClientRect().width) || 320;
+    const clampedWidth = Math.min(400, Math.max(200, measuredWidth));
+    container.innerHTML = '';
     google.accounts.id.renderButton(container, {
       type: 'standard',
       theme: 'filled_black',
       size: 'large',
       text: 'continue_with',
       shape: 'rectangular',
-      width: Math.max(200, Math.floor(container.getBoundingClientRect().width)),
+      width: clampedWidth,
       locale: 'vi',
     });
-    initialized.current = true;
-  }, []);
+    renderedForClientId.current = clientId;
+  }, [clientId]);
 
-  if (!GOOGLE_CLIENT_ID) {
+  useEffect(() => {
+    if (scriptReady && clientId) {
+      initializeButton();
+    }
+  }, [scriptReady, clientId, initializeButton]);
+
+  if (!clientId && configChecked) {
     return <p className="text-center text-xs text-slate-500">Đăng nhập Google chưa được cấu hình trên hệ thống này.</p>;
   }
 
@@ -96,11 +141,14 @@ export function GoogleSignInButton({ onSuccess }: GoogleSignInButtonProps) {
       <Script
         src="https://accounts.google.com/gsi/client"
         strategy="afterInteractive"
-        onReady={initializeButton}
+        onReady={() => {
+          setScriptReady(true);
+          initializeButton();
+        }}
         onError={() => setError('Không tải được dịch vụ đăng nhập Google. Vui lòng thử lại.')}
       />
       <div className={`relative flex min-h-10 justify-center ${submitting ? 'pointer-events-none opacity-60' : ''}`}>
-        <div ref={buttonContainer} className="min-h-10 w-full" />
+        <div ref={buttonContainer} className="flex min-h-10 w-full justify-center" />
         {submitting && (
           <span className="absolute inset-0 flex items-center justify-center" aria-label="Đang đăng nhập">
             <Loader2 size={18} className="animate-spin text-brand-300" />

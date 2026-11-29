@@ -5,10 +5,28 @@ import {
   ProcessingRun, GuestMindmapResponse,
 } from './types';
 
-const BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
+const ENV_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
+
+function resolveBaseUrl(): string {
+  if (typeof window === 'undefined') return ENV_BASE_URL;
+  try {
+    const parsed = new URL(ENV_BASE_URL, window.location.origin);
+    const currentHost = window.location.hostname;
+    if (
+      (currentHost === '127.0.0.1' && parsed.hostname === 'localhost') ||
+      (currentHost === 'localhost' && parsed.hostname === '127.0.0.1')
+    ) {
+      parsed.hostname = currentHost;
+      return parsed.origin;
+    }
+  } catch {
+    // ignore URL parse error and fall back to ENV_BASE_URL
+  }
+  return ENV_BASE_URL;
+}
 
 export const apiClient = axios.create({
-  baseURL: BASE_URL,
+  baseURL: resolveBaseUrl(),
   timeout: 30_000,
   withCredentials: true,
 });
@@ -32,6 +50,11 @@ apiClient.interceptors.response.use(
 // ── Document API ───────────────────────────────────────────────────────────────
 
 export const authApi = {
+  config(): Promise<{ google_client_id: string; google_enabled: boolean }> {
+    return apiClient
+      .get<{ google_client_id: string; google_enabled: boolean }>('/api/auth/config')
+      .then((r) => r.data);
+  },
   register(email: string, password: string): Promise<User> {
     return apiClient.post<User>('/api/auth/register', { email, password }).then((r) => r.data);
   },
@@ -165,6 +188,13 @@ export const mindmapApi = {
   /** Lấy kết quả mindmap đã sinh trước đó */
   get(documentId: string): Promise<MindmapResult> {
     return apiClient.get<MindmapResult>(`/api/mindmap/${documentId}`).then((r) => r.data);
+  },
+
+  /** Lưu các nhánh mindmap sau khi người dùng chỉnh sửa */
+  updateNodes(documentId: string, nodes: MindmapResult['mindmap']['nodes']): Promise<MindmapResult> {
+    return apiClient
+      .put<MindmapResult>(`/api/mindmap/${documentId}`, { nodes })
+      .then((r) => r.data);
   },
 
   /** Kiểm tra Ollama sẵn sàng chưa */

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import email.utils
+import logging
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -20,7 +22,9 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import hash_password, hash_session_token, new_session_token, verify_password
 from app.models.user import User, UserSession
-from app.schemas.auth import CredentialsRequest, GoogleCredentialRequest, UserResponse
+from app.schemas.auth import AuthConfigResponse, CredentialsRequest, GoogleCredentialRequest, UserResponse
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/auth",
@@ -51,24 +55,80 @@ def _clear_session_cookie(response: Response) -> None:
     )
 
 
+class _TrackingGoogleRequest(GoogleRequest):
+    """Wraps GoogleRequest to capture the authoritative Date header from Google."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.server_time: Optional[datetime] = None
+
+    def __call__(self, *args, **kwargs):
+        response = super().__call__(*args, **kwargs)
+        date_header = response.headers.get("date") or response.headers.get("Date")
+        if date_header:
+            try:
+                parsed = email.utils.parsedate_to_datetime(date_header)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                self.server_time = parsed.astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                pass
+        return response
+
+
+def _fetch_google_server_time(request: _TrackingGoogleRequest) -> Optional[datetime]:
+    if request.server_time is not None:
+        return request.server_time
+    try:
+        request(url="https://accounts.google.com/.well-known/openid-configuration", method="GET")
+    except Exception:
+        pass
+    return request.server_time
+
+
 def _verify_google_credential(credential: str) -> dict:
     if not settings.GOOGLE_CLIENT_ID:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Đăng nhập Google chưa được cấu hình",
         )
+    skew = max(60, int(settings.GOOGLE_CLOCK_SKEW_SECONDS))
+    request = _TrackingGoogleRequest()
     try:
         return id_token.verify_oauth2_token(
             credential,
-            GoogleRequest(),
+            request,
             audience=settings.GOOGLE_CLIENT_ID,
+            clock_skew_in_seconds=skew,
         )
     except ValueError as exc:
+        message = str(exc)
+        if "Token used too early" in message or "Token expired" in message:
+            google_now = _fetch_google_server_time(request)
+            if google_now is not None:
+                local_now = datetime.now(timezone.utc)
+                drift = int(abs((local_now - google_now).total_seconds()))
+                try:
+                    claims = id_token.verify_oauth2_token(
+                        credential,
+                        request,
+                        audience=settings.GOOGLE_CLIENT_ID,
+                        clock_skew_in_seconds=drift + skew,
+                    )
+                    google_ts = int(google_now.timestamp())
+                    iat = int(claims.get("iat", 0))
+                    exp = int(claims.get("exp", 0))
+                    if iat <= google_ts + skew and google_ts - skew < exp:
+                        return claims
+                except ValueError as retry_exc:
+                    exc = retry_exc
+        logger.warning("Google ID token verification failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Thông tin xác thực Google không hợp lệ hoặc đã hết hạn",
         ) from exc
     except (GoogleAuthError, RequestException) as exc:
+        logger.warning("Google auth transport error: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Không thể xác minh tài khoản Google lúc này",
@@ -76,7 +136,9 @@ def _verify_google_credential(credential: str) -> dict:
 
 
 def _is_authoritative_google_email(email: str, claims: dict) -> bool:
-    if email.endswith("@gmail.com"):
+    if email.endswith("@gmail.com") or email.endswith("@googlemail.com"):
+        return True
+    if claims.get("email_verified") is True:
         return True
     hosted_domain = claims.get("hd")
     return (
@@ -267,6 +329,14 @@ async def logout(
     _clear_session_cookie(response)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
+
+
+@router.get("/config", response_model=AuthConfigResponse)
+async def get_auth_config() -> AuthConfigResponse:
+    return AuthConfigResponse(
+        google_client_id=settings.GOOGLE_CLIENT_ID,
+        google_enabled=bool(settings.GOOGLE_CLIENT_ID),
+    )
 
 
 @router.get("/me", response_model=UserResponse)
