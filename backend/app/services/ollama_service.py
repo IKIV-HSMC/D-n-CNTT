@@ -169,7 +169,7 @@ async def check_ollama_health() -> dict[str, Any]:
                 "models_available": models,
                 "mindmap_model_loaded": has_model,
             }
-        except (httpx.ConnectError, httpx.HTTPStatusError):
+        except httpx.HTTPError:
             return {
                 "ollama_running": False,
                 "models_available": [],

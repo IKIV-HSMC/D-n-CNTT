@@ -75,8 +75,8 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
     prs = Presentation(io.BytesIO(content))
     slides_text: list[str] = []
 
-    for i, slide in enumerate(prs.slides, start=1):
-        slide_parts: list[str] = [f"[Slide {i}]"]
+    for slide in prs.slides:
+        slide_parts: list[str] = []
 
         # Text từ các shape
         for shape in slide.shapes:
@@ -84,7 +84,9 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
                 for para in shape.text_frame.paragraphs:
                     text = para.text.strip()
                     if text:
-                        slide_parts.append(text)
+                        text = re.sub(r"^\s*\[?\bSlide\s*\d+\]?\s*[:\-–.]?\s*", "", text, flags=re.IGNORECASE).strip()
+                        if text:
+                            slide_parts.append(text)
 
         # Ghi chú (notes)
         if slide.has_notes_slide:
@@ -94,10 +96,22 @@ def _extract_pptx(content: bytes) -> tuple[str, int]:
                 if notes:
                     slide_parts.append(f"[Ghi chú]: {notes}")
 
-        slides_text.append("\n".join(slide_parts))
+        if slide_parts:
+            slides_text.append("\n".join(slide_parts))
 
     full_text = "\n\n".join(slides_text)
     return _normalize(full_text), len(prs.slides)
+
+
+def extract_text_from_bytes(file_type: str, content: bytes) -> tuple[str, int]:
+    """Extract text from an uploaded file without writing it to disk."""
+    if file_type == "pdf":
+        return _extract_pdf(content)
+    if file_type == "docx":
+        return _extract_docx(content)
+    if file_type == "pptx":
+        return _extract_pptx(content)
+    raise ValueError(f"Loại file không hỗ trợ: {file_type}")
 
 
 def _save_extracted_json(
@@ -147,14 +161,7 @@ async def extract_text_background(
             file_bytes = Path(file_path).read_bytes()
 
             # Trích xuất theo loại file
-            if file_type == "pdf":
-                text, page_count = _extract_pdf(file_bytes)
-            elif file_type == "docx":
-                text, page_count = _extract_docx(file_bytes)
-            elif file_type == "pptx":
-                text, page_count = _extract_pptx(file_bytes)
-            else:
-                raise ValueError(f"Loại file không hỗ trợ: {file_type}")
+            text, page_count = extract_text_from_bytes(file_type, file_bytes)
 
             # Kiểm tra file có text không (PDF scan)
             if not text or len(text.strip()) < 10:

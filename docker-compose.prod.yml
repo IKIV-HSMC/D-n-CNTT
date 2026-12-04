@@ -1,0 +1,40 @@
+# ==============================================================================
+# DocMind AI – Docker Compose Production Override (Automatic HTTPS with Caddy)
+# Cách chạy trên server 172.197.161.127:
+#   cp .env.production .env
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# ==============================================================================
+
+services:
+  # Tắt nginx local (port 8080) khi chạy production bằng Caddy (port 80/443)
+  nginx:
+    profiles:
+      - local-nginx
+
+  # Backend production: mặc định bật cookie Secure cho HTTPS
+  backend:
+    environment:
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+
+  # Caddy Reverse Proxy: tự động cấp & gia hạn SSL Let's Encrypt
+  caddy:
+    image: caddy:2-alpine
+    container_name: docmind_caddy
+    restart: unless-stopped
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:-172-197-161-127.sslip.io}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+      - frontend
+
+volumes:
+  caddy_data:
+  caddy_config:
