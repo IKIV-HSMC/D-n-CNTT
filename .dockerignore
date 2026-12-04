@@ -1,0 +1,13 @@
+.git
+.env
+**/node_modules
+**/.next
+**/__pycache__
+.venv
+venv
+AI/*
+!AI/Modelfile
+storage
+docs
+*.log
+*.zip
