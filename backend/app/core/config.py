@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     AUTH_COOKIE_NAME: str = "docmind_session"
     AUTH_SESSION_TTL_DAYS: int = 7
     AUTH_COOKIE_SECURE: bool = False
+    AUTH_COOKIE_SAMESITE: str = "lax"
     GOOGLE_CLIENT_ID: str = ""
     NEXT_PUBLIC_GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLOCK_SKEW_SECONDS: int = 300
