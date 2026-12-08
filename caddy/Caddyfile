@@ -1,0 +1,55 @@
+# ==============================================================================
+# DocMind AI – Caddy Automatic HTTPS Reverse Proxy (Let's Encrypt)
+# Tự động cấp và gia hạn chứng chỉ SSL cho domain https://172-197-161-127.sslip.io
+# ==============================================================================
+
+{
+    # Tự động đăng ký chứng chỉ Let's Encrypt miễn phí
+    auto_https on
+}
+
+# Tự động chuyển hướng mọi truy cập bằng IP trần http://172.197.161.127 sang HTTPS domain
+http://172.197.161.127 {
+    redir https://{$SITE_DOMAIN:172-197-161-127.sslip.io}{uri} permanent
+}
+
+# Domain chính chạy HTTPS (tự động redirect http:// -> https://)
+{$SITE_DOMAIN:172-197-161-127.sslip.io} {
+    encode zstd gzip
+
+    # Giới hạn dung lượng file upload (khớp MAX_UPLOAD_MB=20 trong .env)
+    request_body {
+        max_size 25MB
+    }
+
+    # Cho phép cửa sổ popup Google Sign-In giao tiếp an toàn với trang web
+    header {
+        Cross-Origin-Opener-Policy "same-origin-allow-popups"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    # API backend & health/docs (timeout 600s cho pipeline AI đa đoạn)
+    @backend path /api/* /health /docs /docs/* /openapi.json /redoc
+    handle @backend {
+        reverse_proxy backend:8000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            transport http {
+                read_timeout 600s
+                write_timeout 600s
+                dial_timeout 30s
+            }
+        }
+    }
+
+    # Frontend Next.js
+    handle {
+        reverse_proxy frontend:3000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+}

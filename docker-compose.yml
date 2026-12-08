@@ -59,8 +59,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-changeme}@postgres:5432/${POSTGRES_DB:-docmind}
       STORAGE_PATH: /storage/uploads
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
-      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://localhost:8080","http://localhost:80","http://localhost","http://127.0.0.1:3000","http://127.0.0.1:8080","http://127.0.0.1"]}
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://localhost:8080","http://localhost:80","http://localhost","http://127.0.0.1:3000","http://127.0.0.1:8080","http://127.0.0.1","http://172.197.161.127","http://172-197-161-127.sslip.io","https://172-197-161-127.sslip.io"]}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-571104541129-jtbl996dk1f6cdsg2rgtj9h1b9sjo1qb.apps.googleusercontent.com}}
       OLLAMA_HOST: ${BACKEND_OLLAMA_HOST:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-mindmap-model}
       OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-120}
@@ -117,12 +118,12 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
-        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-571104541129-jtbl996dk1f6cdsg2rgtj9h1b9sjo1qb.apps.googleusercontent.com}
     container_name: docmind_frontend
     restart: unless-stopped
     environment:
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
-      NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+      NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-571104541129-jtbl996dk1f6cdsg2rgtj9h1b9sjo1qb.apps.googleusercontent.com}
     ports:
       - "3000:3000"
     depends_on:
