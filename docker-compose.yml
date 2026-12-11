@@ -25,6 +25,9 @@ services:
     image: ollama/ollama:latest
     container_name: docmind_ollama
     restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: "30m"
+      OLLAMA_NUM_PARALLEL: "2"
     ports:
       - "11434:11434"
     volumes:
@@ -36,9 +39,7 @@ services:
         ollama serve &
         SERVER_PID=$$!
         until ollama list >/dev/null 2>&1; do sleep 1; done
-        if ! ollama list | grep -q "mindmap-model"; then
-          ollama create mindmap-model -f /Modelfile || true
-        fi
+        ollama create mindmap-model -f /Modelfile || true
         wait $$SERVER_PID
     healthcheck:
       test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]

@@ -15,7 +15,56 @@ interface FlashcardQuizProps {
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'] as const;
 
 function stripSlidePrefix(text: string): string {
-  return (text || '').replace(/\[?\bSlide\s*\d+\]?\s*[:\-–.]?\s*/gi, '').replace(/\s+/g, ' ').trim();
+  return (text || '')
+    .replace(/\[?\bSlide\s*\d+\]?\s*[:\-–.]?\s*/gi, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .trim();
+}
+
+type AnswerShape = 'bullets' | 'short' | 'sentence';
+
+function classifyAnswerShape(text: string): AnswerShape {
+  if (text.includes('•') || /\n\s*[-*]/.test(text)) return 'bullets';
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length <= 5 && text.length <= 42 && !/[.!?]$/.test(text)) return 'short';
+  return 'sentence';
+}
+
+function isVietnameseText(text: string): boolean {
+  return /[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/i.test(text);
+}
+
+function scoreDistractorSimilarity(correct: string, candidate: string, front: string): number {
+  const corrShape = classifyAnswerShape(correct);
+  const candShape = classifyAnswerShape(candidate);
+  let score = corrShape === candShape ? 120 : -60;
+
+  const lenRatio = Math.min(correct.length, candidate.length) / Math.max(correct.length, candidate.length, 1);
+  const corrWords = correct.split(/\s+/).length;
+  const candWords = candidate.split(/\s+/).length;
+  const wordRatio = Math.min(corrWords, candWords) / Math.max(corrWords, candWords, 1);
+  score += lenRatio * 55 + wordRatio * 25;
+
+  if (corrShape === 'bullets' && candShape === 'bullets') {
+    const corrLines = correct.split('\n').length;
+    const candLines = candidate.split('\n').length;
+    score -= Math.abs(corrLines - candLines) * 12;
+  }
+
+  // Không chọn cụm từ đã xuất hiện nguyên văn ngay trong câu hỏi điền khuyết
+  if (corrShape === 'short' && front.toLowerCase().includes(candidate.toLowerCase())) {
+    score -= 100;
+  }
+
+  // Khớp kiểu chữ hoa/thường đầu dòng cho đáp án cụm từ ngắn
+  const corrStartsLower = /^[a-zà-ỹđ]/.test(correct);
+  const candStartsLower = /^[a-zà-ỹđ]/.test(candidate);
+  if (corrStartsLower === candStartsLower) {
+    score += 10;
+  }
+
+  return score;
 }
 
 function hashString(str: string): number {
@@ -45,6 +94,7 @@ export function FlashcardQuiz({ cards, nodes = [] }: FlashcardQuizProps) {
         ...c,
         front: stripSlidePrefix(c.front),
         back: stripSlidePrefix(c.back),
+        distractors: (c.distractors ?? []).map((d) => stripSlidePrefix(d)).filter((d) => d.length >= 2),
       })),
     [cards]
   );
@@ -55,68 +105,118 @@ export function FlashcardQuiz({ cards, nodes = [] }: FlashcardQuizProps) {
     setSelectedAnswers({});
   }, [cards]);
 
-  // Xây dựng bộ 4 đáp án A, B, C, D cho từng câu hỏi
+  // Xây dựng bộ 4 đáp án A, B, C, D có cấu trúc & độ dài tương đồng cho từng câu hỏi
   const mcqQuestions = useMemo(() => {
     const allCardBacks = cleanedCards
       .map((c) => c.back)
-      .filter((b) => b && b.length >= 4);
+      .filter((b) => b && b.length >= 3);
 
     const allNodeDescs = nodes
       .map((n) => stripSlidePrefix(n.description || ''))
-      .filter((d) => d && d.length >= 15);
+      .filter((d) => d && d.length >= 16);
 
-    const fallbackDistractors = [
-      'Nội dung này không được đề cập trực tiếp trong tài liệu nguồn.',
-      'Đây là thông tin phụ trợ nằm ngoài luận điểm chính của bài học.',
-      'Khái niệm này thuộc một nhánh chủ đề khác trong tài liệu.',
-    ];
+    const allNodeShortLabels = nodes
+      .slice(1)
+      .map((n) => stripSlidePrefix(n.label || ''))
+      .filter((l) => l && l.length >= 4 && l.split(/\s+/).length <= 6);
+
+    // Xây sẵn các cụm danh sách bullet theo nhánh cha để dự phòng cho câu hỏi dạng liệt kê
+    const childrenByParent = new Map<string, string[]>();
+    for (const n of nodes) {
+      if (n.parent_id) {
+        const list = childrenByParent.get(n.parent_id) ?? [];
+        list.push(stripSlidePrefix(n.label));
+        childrenByParent.set(n.parent_id, list);
+      }
+    }
+    const branchBulletLists = Array.from(childrenByParent.entries())
+      .filter(([pid, items]) => pid !== nodes[0]?.id && items.length >= 3)
+      .map(([, items]) => items.slice(0, 6).map((it) => `• ${it}`).join('\n'));
 
     return cleanedCards.map((card, idx) => {
       const correct = card.back;
       const correctNorm = correct.toLowerCase();
+      const shape = classifyAnswerShape(correct);
+      const isVi = isVietnameseText(`${card.front} ${correct}`);
 
-      const candidatePool: string[] = [];
+      const distractors: string[] = [];
       const seen = new Set<string>([correctNorm]);
 
-      // Ưu tiên lấy đáp án của các thẻ flashcard khác làm phương án nhiễu
-      for (let offset = 1; offset < allCardBacks.length; offset++) {
-        const candidate = allCardBacks[(idx + offset) % allCardBacks.length];
-        const norm = candidate.toLowerCase();
+      // 1. Ưu tiên sử dụng bộ phương án nhiễu đồng dạng đã được thuật toán Backend tổng hợp riêng cho thẻ này
+      for (const prebuilt of card.distractors ?? []) {
+        const norm = prebuilt.toLowerCase();
         if (!seen.has(norm)) {
           seen.add(norm);
-          candidatePool.push(candidate);
+          distractors.push(prebuilt);
         }
-        if (candidatePool.length >= 6) break;
+        if (distractors.length >= 3) break;
       }
 
-      // Bổ sung từ mô tả của các nhánh mindmap khác nếu tài liệu có ít hơn 4 thẻ
-      if (candidatePool.length < 3) {
-        for (const desc of allNodeDescs) {
-          const norm = desc.toLowerCase();
-          if (!seen.has(norm)) {
-            seen.add(norm);
-            candidatePool.push(desc);
+      // 2. Nếu thẻ chưa có sẵn đủ 3 distractors (ví dụ dữ liệu cũ hoặc AI mode), chấm điểm tương đồng về định dạng & độ dài
+      if (distractors.length < 3) {
+        const rawCandidates =
+          shape === 'bullets'
+            ? [...branchBulletLists, ...allCardBacks]
+            : shape === 'short'
+              ? [...allCardBacks, ...allNodeShortLabels]
+              : [...allCardBacks, ...allNodeDescs];
+
+        const scored: { text: string; score: number }[] = [];
+        const localSeen = new Set<string>(seen);
+
+        for (let offset = 0; offset < rawCandidates.length; offset++) {
+          const cand = rawCandidates[(idx + offset) % rawCandidates.length];
+          const norm = cand.toLowerCase();
+          if (localSeen.has(norm) || norm.includes(correctNorm) || correctNorm.includes(norm)) {
+            continue;
           }
-          if (candidatePool.length >= 4) break;
+          localSeen.add(norm);
+          scored.push({
+            text: cand,
+            score: scoreDistractorSimilarity(correct, cand, card.front),
+          });
+        }
+
+        scored.sort((a, b) => b.score - a.score);
+        for (const item of scored) {
+          distractors.push(item.text);
+          seen.add(item.text.toLowerCase());
+          if (distractors.length >= 3) break;
         }
       }
 
-      // Dự phòng nếu vẫn chưa đủ 3 phương án nhiễu
+      // 3. Dự phòng cuối cùng theo đúng ngôn ngữ & hình thức của đáp án đúng
+      const fallbackDistractors =
+        shape === 'short'
+          ? isVi
+            ? ['khái niệm bổ trợ', 'thành phần liên quan', 'yếu tố nền tảng']
+            : ['auxiliary concept', 'related component', 'underlying factor']
+          : isVi
+            ? [
+                'Nội dung đối chứng thuộc một khía cạnh khác, không phải đặc điểm của mục này.',
+                'Luận điểm phụ trợ nằm ngoài phạm vi mô tả trực tiếp của khái niệm đang xét.',
+                'Đặc điểm áp dụng cho nhánh chủ đề khác trong bố cục tài liệu.',
+              ]
+            : [
+                'Applies to a different category rather than the concept asked in this section.',
+                'Describes a separate mechanism outside the scope of this specific topic.',
+                'Refers to an auxiliary property belonging to another branch of the document.',
+              ];
+
       for (const fb of fallbackDistractors) {
-        if (candidatePool.length >= 3) break;
+        if (distractors.length >= 3) break;
         const norm = fb.toLowerCase();
         if (!seen.has(norm)) {
           seen.add(norm);
-          candidatePool.push(fb);
+          distractors.push(fb);
         }
       }
 
-      // Chọn 3 phương án nhiễu và trộn vị trí A, B, C, D một cách nhất quán
+      // Trộn vị trí A, B, C, D nhất quán theo seed
       const seed = hashString(`${idx}-${card.front}-${shuffleSeed}`);
-      const distractors = candidatePool.slice(0, 3);
       const rawOptions = [
         { text: correct, isCorrect: true },
-        ...distractors.map((d) => ({ text: d, isCorrect: false })),
+        ...distractors.slice(0, 3).map((d) => ({ text: d, isCorrect: false })),
       ];
 
       // Hoán vị dựa trên seed để đáp án đúng rải đều ở các vị trí A, B, C, D
@@ -323,7 +423,7 @@ export function FlashcardQuiz({ cards, nodes = [] }: FlashcardQuizProps) {
                   >
                     {letter}
                   </span>
-                  <span className="flex-1 text-sm leading-relaxed pt-0.5">
+                  <span className="flex-1 whitespace-pre-line text-sm leading-relaxed pt-0.5">
                     {opt.text}
                   </span>
                   {hasAnswered && isRightOption && (

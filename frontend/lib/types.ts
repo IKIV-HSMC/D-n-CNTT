@@ -84,6 +84,8 @@ export interface Flashcard {
   front: string;
   back: string;
   node_id: string | null;
+  kind?: string;
+  distractors?: string[];
 }
 
 export type ReviewRating = 'again' | 'hard' | 'good' | 'easy';

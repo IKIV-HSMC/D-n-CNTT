@@ -20,12 +20,14 @@ import html
 import logging
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import get_current_user
 from app.api.dependencies import validate_request_origin
@@ -39,7 +41,7 @@ from app.schemas.mindmap_save import MindmapGraphSave
 from app.services.ai_pipeline import AIServiceError, build_mermaid
 from app.core.config import settings
 from app.services.file_validator import FileTooLargeError, InvalidFileError, validate_and_read
-from app.services.mindmap_generator import generate_mindmap_result
+from app.services.mindmap_generator import generate_mindmap_result, persist_mindmap_result
 from app.services.ollama_service import check_ollama_health
 from app.services.text_extractor import extract_text_from_bytes
 
@@ -87,7 +89,7 @@ async def generate_guest_mindmap(
 
     filename = Path((file.filename or "tai-lieu").replace("\\", "/")).name[:255]
     try:
-        extracted_text, page_count = extract_text_from_bytes(file_type, content)
+        extracted_text, page_count = await run_in_threadpool(extract_text_from_bytes, file_type, content)
     except Exception as exc:  # noqa: BLE001
         logger.info("Guest upload could not be extracted: %s", exc)
         raise HTTPException(
@@ -169,6 +171,34 @@ async def generate_mindmap(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "EMPTY_TEXT", "message": "Tài liệu không có nội dung văn bản."},
         )
+
+    # Chế độ 'engine' chạy 100% bằng thuật toán phân tích cấu trúc & TF-IDF trên CPU:
+    # xử lý và lưu trực tiếp ngay lập tức, không cần xếp hàng chờ worker AI hay Ollama.
+    if mode == "engine":
+        now = datetime.now(timezone.utc)
+        result = await generate_mindmap_result(
+            mode="engine",
+            extracted_text=doc.extracted_text,
+            original_filename=doc.original_filename,
+        )
+        result["document_id"] = str(doc.id)
+        result = await persist_mindmap_result(db, doc, result)
+        run = ProcessingRun(
+            document_id=doc.id,
+            user_id=user.id,
+            mode="engine",
+            status="completed",
+            stage="completed",
+            progress=100,
+            attempts=1,
+            result_data=json.dumps(result, ensure_ascii=False),
+            started_at=now,
+            completed_at=now,
+        )
+        db.add(run)
+        await db.commit()
+        await db.refresh(run)
+        return _run_response(run)
 
     run = ProcessingRun(document_id=doc.id, user_id=user.id, mode=mode)
     db.add(run)

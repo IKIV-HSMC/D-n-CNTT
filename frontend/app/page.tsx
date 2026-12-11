@@ -164,8 +164,13 @@ export default function Home() {
                 onClick={() => setMode('engine')}
                 className={`rounded-xl border p-3 text-left transition-colors ${mode === 'engine' ? 'border-brand-500/50 bg-brand-500/10' : 'border-white/5 bg-white/[0.02] hover:bg-white/[0.04]'}`}
               >
-                <span className="block text-sm font-medium text-slate-200">Theo bố cục tài liệu</span>
-                <span className="mt-1 block text-xs text-slate-500">Nhanh, phù hợp file có tiêu đề và gạch đầu dòng rõ ràng.</span>
+                <span className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-slate-200">Theo bố cục tài liệu</span>
+                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">100% Thuật toán</span>
+                </span>
+                <span className="mt-1 block text-xs leading-relaxed text-slate-400">
+                  Tức thì, không gọi AI. Hỗ trợ cả tài liệu có đề mục/slide lẫn văn bản tự luận nhiều đoạn.
+                </span>
               </button>
               <button
                 type="button"
@@ -173,7 +178,9 @@ export default function Home() {
                 className={`rounded-xl border p-3 text-left transition-colors ${mode === 'ai' ? 'border-purple-500/50 bg-purple-500/10' : 'border-white/5 bg-white/[0.02] hover:bg-white/[0.04]'}`}
               >
                 <span className="block text-sm font-medium text-purple-200">Phân tích nội dung bằng AI · Khuyên dùng</span>
-                <span className="mt-1 block text-xs text-slate-400">Nhóm ý theo chủ đề, giải thích nhánh và tạo câu hỏi-đáp án có ngữ cảnh. Cần AI provider/model đang hoạt động.</span>
+                <span className="mt-1 block text-xs leading-relaxed text-slate-400">
+                  Nhóm ý theo chủ đề, giải thích nhánh và tạo câu hỏi-đáp án có ngữ cảnh qua AI model.
+                </span>
               </button>
             </div>
           </div>

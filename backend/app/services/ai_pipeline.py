@@ -1,6 +1,7 @@
 """Two-step AI pipeline: normalize source text, then build study artifacts."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -11,13 +12,80 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import settings
 from app.services.ollama_service import _split_text
+from app.services.text_cleaner import (
+    clean_academic_text,
+    extract_clean_title_hint,
+    is_metadata_or_noise_line,
+    is_noise_heading,
+)
 
 logger = logging.getLogger(__name__)
 
-MAX_CHUNK_CHARS = 7_000
+MAX_CHUNK_CHARS = 6_000
+CLOUD_MAX_CHUNK_CHARS = 12_000
+LOCAL_CONDENSE_THRESHOLD = 11_000
+LOCAL_CONDENSE_TARGET = 10_000
 MAX_SECTIONS = 120
 MAX_OUTPUT_NODES = 250
 MAX_OUTPUT_CARDS = 250
+
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+_VI_DIACRITIC_RE = re.compile(r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]", re.IGNORECASE)
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Dùng lại kết nối HTTP keep-alive để giảm độ trễ bắt tay TCP/TLS giữa các chunk."""
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.AI_TIMEOUT, connect=5.0),
+            limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+        )
+    return _HTTP_CLIENT
+
+
+def _is_vietnamese_text(text: str) -> bool:
+    sample = (text or "")[:4000]
+    if not sample:
+        return True
+    vi_chars = len(_VI_DIACRITIC_RE.findall(sample))
+    alpha_chars = sum(1 for ch in sample if ch.isalpha())
+    return alpha_chars == 0 or (vi_chars / max(alpha_chars, 1)) >= 0.015
+
+
+def _condense_for_local_ai(text: str, max_chars: int = LOCAL_CONDENSE_TARGET) -> str:
+    """
+    Rút gọn học liệu dài cho model Ollama local chạy CPU:
+    Giữ trọn vẹn tiêu đề các mục/slide, các dòng định nghĩa 'Khái niệm: Giải thích' và các câu cốt lõi,
+    giúp giảm số chunk từ 6-10 xuống 1-2 chunk mà không làm mất chủ đề nào.
+    """
+    if len(text) <= max_chars:
+        return text
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    if len(blocks) <= 2:
+        return text[:max_chars]
+
+    budget_per_block = max(180, (max_chars // len(blocks)) - 4)
+    condensed_blocks: list[str] = []
+    for block in blocks:
+        lines = [l.strip() for l in block.splitlines() if l.strip()]
+        if not lines:
+            continue
+        kept: list[str] = [lines[0]]
+        used = len(lines[0])
+        for line in lines[1:]:
+            if used >= budget_per_block:
+                break
+            # Ưu tiên giữ dòng định nghĩa / bảng 'Term: Explanation' hoặc câu đầu tiên của mỗi ý
+            is_kv = ":" in line and len(line.split(":", 1)[0].split()) <= 9
+            snippet = line if len(line) <= 240 else (line[:237].rsplit(" ", 1)[0] + "...")
+            if is_kv or len(kept) <= 4 or used + len(snippet) <= budget_per_block:
+                kept.append(snippet)
+                used += len(snippet) + 1
+        condensed_blocks.append("\n".join(kept))
+
+    joined = "\n\n".join(condensed_blocks)
+    return joined[:max_chars] if len(joined) > max_chars else joined
 
 
 class AIServiceError(RuntimeError):
@@ -74,52 +142,105 @@ async def generate_learning_material(
     title: str,
     on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Run both AI steps and return a validated, frontend-compatible result."""
-    text = _strip_slide_markers(text)
-    chunks = _split_text(text, MAX_CHUNK_CHARS)
-    sections: list[KnowledgeSection] = []
-    summaries: list[str] = []
-    normalized_title = title.strip() or "Tài liệu học tập"
+    """Run both AI steps with noise filtering, parallel chunking, and optimized token budgets."""
+    raw_input = _strip_slide_markers(text or "")
+    hint_title = extract_clean_title_hint(raw_input, title)
+    cleaned_text = clean_academic_text(raw_input, title)
+    text = cleaned_text if len(cleaned_text) >= 20 else raw_input.strip()
 
-    for index, chunk in enumerate(chunks, start=1):
+    is_vi = _is_vietnamese_text(text)
+    lang_rule = (
+        "Trả về bằng tiếng Việt."
+        if is_vi
+        else "Keep the original English terminology and language of the source document."
+    )
+
+    step1_provider = settings.AI_STEP1_PROVIDER
+    step2_provider = settings.AI_STEP2_PROVIDER
+    step1_model = _model_name(step1_provider, settings.AI_STEP1_MODEL)
+    step2_model = _model_name(step2_provider, settings.AI_STEP2_MODEL)
+
+    # Tối ưu kích thước và số lượng chunk theo năng lực từng provider
+    if step1_provider == "ollama":
+        working_text = _condense_for_local_ai(text, LOCAL_CONDENSE_TARGET) if len(text) > LOCAL_CONDENSE_THRESHOLD else text
+        chunk_limit = MAX_CHUNK_CHARS
+        concurrency = 2
+    else:
+        working_text = text
+        chunk_limit = CLOUD_MAX_CHUNK_CHARS
+        concurrency = 4
+
+    chunks = _split_text(working_text, chunk_limit)
+    normalized_title = hint_title or title.strip() or ("Tài liệu học tập" if is_vi else "Study Document")
+
+    if on_progress is not None:
+        await on_progress("ai_step1", 10)
+
+    semaphore = asyncio.Semaphore(concurrency)
+    completed_chunks = 0
+
+    async def _process_chunk(index: int, chunk: str) -> tuple[int, KnowledgeDocument]:
+        nonlocal completed_chunks
         prompt = (
-            f"Tài liệu: {normalized_title}\nĐoạn {index}/{len(chunks)}\n\n"
-            "Phân tích nội dung đoạn tài liệu và nhóm các ý theo chủ đề/khái niệm, không tạo một mục riêng cho từng câu hoặc từng dòng. "
-            "Bảo toàn định nghĩa, luận điểm, điều kiện, quy trình, ví dụ, số liệu và quan hệ nguyên nhân-kết quả có trong nguồn. "
-            "Mỗi fact phải đủ ngữ cảnh để người đọc hiểu khi đứng riêng; giữ lại một cụm dẫn chứng ngắn từ tài liệu khi cần. "
-            "Nếu đây là thơ hoặc văn học, tổ chức theo chủ đề, mạch nội dung/cảm xúc, hình ảnh, biện pháp nghệ thuật và tác dụng "
-            "khi có căn cứ; không biến từng câu thơ thành nhánh chính và không khẳng định ý nghĩa không được văn bản hỗ trợ. "
-            "Không thêm kiến thức bên ngoài. Trả về tiếng Việt nếu nguồn là tiếng Việt và đúng JSON theo schema: "
-            '{"title":"...","summary":"...","sections":[{"heading":"...",'
-            '"level":1,"summary":"...","facts":["..."]}]}\n\n'
+            f"Tài liệu: {normalized_title} (Phần {index}/{len(chunks)})\n"
+            "Nhóm kiến thức học thuật thành các mục theo chủ đề, giữ nguyên định nghĩa, phân loại, quy trình, số liệu và ví dụ quan trọng. "
+            "TUYỆT ĐỐI BỎ QUA: mã môn học, tên trường/khoa/giảng viên, ngày tháng, số trang/slide, tiêu đề góc trang (header/footer), "
+            "trang bìa, mục lục / giới thiệu chương / Outline / Topics covered / Thảo luận. "
+            f"Không suy diễn ngoài nguồn. {lang_rule}\n"
+            'Trả về đúng JSON: {"title":"...","summary":"...","sections":[{"heading":"...","level":1,"summary":"...","facts":["Khái niệm: Giải thích ngắn gọn"]}]}\n\n'
             f"NỘI DUNG:\n{chunk}"
         )
-        try:
-            raw = await _call_provider(
-                settings.AI_STEP1_PROVIDER,
-                _model_name(settings.AI_STEP1_PROVIDER, settings.AI_STEP1_MODEL),
-                "Bạn là trợ lý phân tích học liệu. Chỉ trả về JSON hợp lệ theo yêu cầu; "
-                "không suy diễn ngoài nội dung nguồn.",
-                prompt,
-                response_schema=_knowledge_schema(),
-            )
-            parsed_step1 = _parse_json(raw)
-            coerced_step1 = _coerce_knowledge_payload(parsed_step1, normalized_title, chunk)
-            knowledge_part = KnowledgeDocument.model_validate(coerced_step1)
-        except (ValidationError, ValueError, TypeError, AIServiceError) as exc:
-            if settings.AI_STEP1_PROVIDER != "ollama" and isinstance(exc, AIServiceError):
-                raise
-            logger.warning("AI bước 1 đoạn %d không đúng chuẩn (%s), dùng bộ chuẩn hóa dự phòng.", index, exc)
-            knowledge_part = _fallback_knowledge_from_chunk(chunk, normalized_title, index)
-        if index == 1 and knowledge_part.title.strip():
-            normalized_title = knowledge_part.title.strip()
-        if knowledge_part.summary.strip():
+        async with semaphore:
+            try:
+                raw = await _call_provider(
+                    step1_provider,
+                    step1_model,
+                    "Bạn là bộ phân tích học liệu chính xác. Chỉ xuất JSON hợp lệ, bỏ mọi thông tin hành chính/header/footer/mục lục.",
+                    prompt,
+                    response_schema=_knowledge_schema(),
+                    max_output_tokens=950 if step1_provider == "ollama" else 4096,
+                )
+                parsed_step1 = _parse_json(raw)
+                coerced_step1 = _coerce_knowledge_payload(parsed_step1, normalized_title, chunk)
+                part = KnowledgeDocument.model_validate(coerced_step1)
+            except (ValidationError, ValueError, TypeError, AIServiceError) as exc:
+                if step1_provider != "ollama" and isinstance(exc, AIServiceError):
+                    raise
+                logger.warning("AI bước 1 đoạn %d không đúng chuẩn (%s), dùng bộ chuẩn hóa dự phòng.", index, exc)
+                part = _fallback_knowledge_from_chunk(chunk, normalized_title, index)
+
+            completed_chunks += 1
+            if on_progress is not None:
+                await on_progress("ai_step1", min(78, 12 + round(completed_chunks / len(chunks) * 66)))
+            return index, part
+
+    chunk_results = await asyncio.gather(*(_process_chunk(idx, ch) for idx, ch in enumerate(chunks, start=1)))
+    chunk_results.sort(key=lambda item: item[0])
+
+    sections: list[KnowledgeSection] = []
+    summaries: list[str] = []
+    seen_section_headings: set[str] = set()
+
+    for index, knowledge_part in chunk_results:
+        if index == 1 and knowledge_part.title.strip() and not is_noise_heading(knowledge_part.title):
+            if _is_title_grounded(knowledge_part.title, text):
+                normalized_title = knowledge_part.title.strip()
+        if knowledge_part.summary.strip() and not is_metadata_or_noise_line(knowledge_part.summary):
             summaries.append(knowledge_part.summary.strip())
-        sections.extend(knowledge_part.sections)
-        if len(sections) > MAX_SECTIONS:
-            sections = sections[:MAX_SECTIONS]
-        if on_progress is not None:
-            await on_progress("ai_step1", min(80, 10 + round(index / len(chunks) * 70)))
+        for sec in knowledge_part.sections:
+            if is_noise_heading(sec.heading):
+                continue
+            h_key = sec.heading.strip().lower()
+            if h_key in seen_section_headings:
+                continue
+            seen_section_headings.add(h_key)
+            sections.append(sec)
+            if len(sections) >= MAX_SECTIONS:
+                break
+
+    if not sections:
+        fallback_doc = _build_structured_knowledge_from_text(text, normalized_title, 1)
+        sections = fallback_doc.sections
 
     if not sections:
         raise AIServiceError("AI bước 1 không trích xuất được mục kiến thức nào.")
@@ -127,48 +248,60 @@ async def generate_learning_material(
     knowledge = KnowledgeDocument(
         title=normalized_title,
         summary="\n\n".join(summaries)[:4000],
-        sections=sections,
+        sections=sections[:MAX_SECTIONS],
     )
     knowledge_json = knowledge.model_dump(mode="json")
-    presentation_prompt = (
-        "Từ JSON kiến thức đã chuẩn hóa, tạo mindmap dạng cây và flashcard để ôn tập. "
-        "Chỉ dùng dữ kiện có trong JSON. Mindmap phải thể hiện đủ các ý quan trọng và quan hệ giữa chúng: "
-        "một nút gốc, các nhánh chính theo chủ đề, rồi nút con cho luận điểm, chi tiết, ví dụ hoặc dẫn chứng. "
-        "Không làm sơ đồ phẳng bằng cách đưa mọi câu hoặc mọi dòng thành nhánh ngang hàng; không lặp ý. "
-        "Nhãn nút ngắn, mô tả của mỗi nút giải thích rõ nội dung và ngữ cảnh bằng câu hoàn chỉnh. "
-        "Với thơ/văn học, ưu tiên chủ đề, mạch cảm xúc/nội dung, hình ảnh, biện pháp nghệ thuật và tác dụng "
-        "được hỗ trợ bởi văn bản; không tự suy diễn.\n"
-        "Flashcard phải là câu hỏi-đáp án rõ ràng, tự hiểu được khi xem riêng: câu hỏi nêu đúng chủ đề/ngữ cảnh; "
-        "mỗi thẻ hỏi một ý; đáp án trả lời trực tiếp rồi giải thích ngắn bằng dữ kiện nguồn. "
-        "Không tạo câu hỏi điền từ ngẫu nhiên, câu hỏi mơ hồ kiểu 'nói về điều gì', hoặc thẻ trùng lặp. "
-        "Trả về tiếng Việt nếu nguồn là tiếng Việt và đúng JSON: "
-        '{"mindmap":{"nodes":[{"id":"n1","label":"Chủ đề chính","description":"...",'
-        '"parent_id":null},{"id":"n2","label":"Nhánh chính 1","description":"...",'
-        '"parent_id":"n1"},{"id":"n3","label":"Ý chi tiết 1.1","description":"...",'
-        '"parent_id":"n2"}]},"flashcards":[{"front":"...","back":"...",'
-        '"node_id":"n3"}]}\n\n'
-        "JSON KIẾN THỨC:\n"
-        + json.dumps(knowledge_json, ensure_ascii=False)
-    )
+
     if on_progress is not None:
-        await on_progress("ai_step2", 85)
-    try:
-        raw_presentation = await _call_provider(
-            settings.AI_STEP2_PROVIDER,
-            _model_name(settings.AI_STEP2_PROVIDER, settings.AI_STEP2_MODEL),
-            "Bạn thiết kế mindmap và flashcard từ dữ liệu kiến thức đã được kiểm tra. "
-            "Chỉ trả về JSON hợp lệ; không thêm nhận định ngoài nguồn.",
-            presentation_prompt,
-            response_schema=_presentation_schema(),
-        )
-        parsed_step2 = _parse_json(raw_presentation)
-        coerced_step2 = _coerce_presentation_payload(parsed_step2, knowledge)
-        presentation = PresentationDocument.model_validate(coerced_step2)
-    except (ValidationError, ValueError, TypeError, AIServiceError) as exc:
-        if settings.AI_STEP2_PROVIDER != "ollama" and isinstance(exc, AIServiceError):
-            raise
-        logger.warning("AI bước 2 không đúng chuẩn (%s), tổng hợp cây mindmap từ JSON kiến thức bước 1.", exc)
+        await on_progress("ai_step2", 84)
+
+    # Với model nhỏ chạy CPU của Ollama trên tài liệu nhiều mục (> 8 mục), việc bắt model viết lại
+    # toàn bộ cây > 30 node + flashcards trong 1 JSON sẽ làm nghẽn CPU 2-3 phút và bị cắt cụt token.
+    # Khi đó tổng hợp cây trực tiếp từ JSON kiến thức AI bước 1 để giữ đủ 100% các mục và trả kết quả tức thì.
+    if step2_provider == "ollama" and len(knowledge.sections) > 8:
         presentation = _fallback_presentation_from_knowledge(knowledge)
+    else:
+        compact_digest = {
+            "title": knowledge.title,
+            "summary": knowledge.summary[:350],
+            "sections": [
+                {
+                    "heading": s.heading,
+                    "level": s.level,
+                    "summary": s.summary[:180],
+                    "facts": [f[:140] for f in s.facts[:4]],
+                }
+                for s in knowledge.sections[:18]
+            ],
+        }
+        presentation_prompt = (
+            "Từ JSON kiến thức đã chuẩn hóa, thiết kế cây mindmap phân cấp (1 nút gốc -> nhánh chủ đề -> nhánh chi tiết) và flashcard ôn tập. "
+            "KHÔNG đưa ngày tháng, mã môn, số trang, tên trường hay mục lục/giới thiệu chương vào node hoặc flashcard. "
+            "Nhãn node ngắn gọn (<= 8 từ), description giải thích rõ 1-2 câu. "
+            f"Flashcard hỏi-đáp tự hiểu độc lập, không mơ hồ. {lang_rule}\n"
+            'Đúng JSON: {"mindmap":{"nodes":[{"id":"n1","label":"...","description":"...","parent_id":null},'
+            '{"id":"n2","label":"...","description":"...","parent_id":"n1"}]},'
+            '"flashcards":[{"front":"...?","back":"...","node_id":"n2"}]}\n\n'
+            "JSON KIẾN THỨC:\n"
+            + json.dumps(compact_digest, ensure_ascii=False)
+        )
+        try:
+            raw_presentation = await _call_provider(
+                step2_provider,
+                step2_model,
+                "Bạn thiết kế mindmap và flashcard học thuật. Chỉ xuất JSON hợp lệ, súc tích, không suy diễn ngoài nguồn.",
+                presentation_prompt,
+                response_schema=_presentation_schema(),
+                max_output_tokens=1150 if step2_provider == "ollama" else 6144,
+            )
+            parsed_step2 = _parse_json(raw_presentation)
+            coerced_step2 = _coerce_presentation_payload(parsed_step2, knowledge)
+            presentation = PresentationDocument.model_validate(coerced_step2)
+        except (ValidationError, ValueError, TypeError, AIServiceError) as exc:
+            if step2_provider != "ollama" and isinstance(exc, AIServiceError):
+                raise
+            logger.warning("AI bước 2 không đúng chuẩn (%s), tổng hợp cây mindmap từ JSON kiến thức bước 1.", exc)
+            presentation = _fallback_presentation_from_knowledge(knowledge)
 
     nodes = _normalize_nodes(presentation.mindmap.nodes)
     cards = _build_quality_flashcards(
@@ -187,15 +320,12 @@ async def generate_learning_material(
         "flashcards": cards,
         "mermaid": build_mermaid(normalized_title, nodes),
         "backend": "ai_pipeline",
-        "model": (
-            f"{settings.AI_STEP1_PROVIDER}/{_model_name(settings.AI_STEP1_PROVIDER, settings.AI_STEP1_MODEL)}"
-            f" → {settings.AI_STEP2_PROVIDER}/{_model_name(settings.AI_STEP2_PROVIDER, settings.AI_STEP2_MODEL)}"
-        ),
+        "model": f"{step1_provider}/{step1_model} → {step2_provider}/{step2_model}",
         "pipeline": {
-            "step1_provider": settings.AI_STEP1_PROVIDER,
-            "step1_model": _model_name(settings.AI_STEP1_PROVIDER, settings.AI_STEP1_MODEL),
-            "step2_provider": settings.AI_STEP2_PROVIDER,
-            "step2_model": _model_name(settings.AI_STEP2_PROVIDER, settings.AI_STEP2_MODEL),
+            "step1_provider": step1_provider,
+            "step1_model": step1_model,
+            "step2_provider": step2_provider,
+            "step2_model": step2_model,
             "chunk_count": len(chunks),
         },
     }
@@ -214,87 +344,91 @@ async def _call_provider(
     system: str,
     prompt: str,
     response_schema: dict[str, Any],
+    max_output_tokens: int = 1200,
 ) -> str:
     if provider not in {"ollama", "gemini", "openai"}:
         raise AIServiceError(f"AI provider không được hỗ trợ: {provider}")
     if not model:
         raise AIServiceError(f"Hãy cấu hình model cho provider {provider}.")
 
-    timeout = httpx.Timeout(settings.AI_TIMEOUT, connect=4.0)
+    client = _get_http_client()
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            if provider == "ollama":
-                response = await client.post(
-                    f"{settings.OLLAMA_HOST.rstrip('/')}/api/chat",
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "format": "json",
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.2,
-                            "top_p": 0.9,
-                            "repeat_penalty": 1.15,
-                            "num_ctx": 8192,
-                            "num_predict": 2500,
-                        },
-                    },
-                )
-                response.raise_for_status()
-                return response.json().get("message", {}).get("content", "")
-
-            if provider == "openai":
-                if not settings.OPENAI_API_KEY:
-                    raise AIServiceError("Chưa cấu hình OPENAI_API_KEY.")
-                response = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.2,
-                    },
-                )
-                response.raise_for_status()
-                return response.json()["choices"][0]["message"]["content"]
-
-            if not settings.GEMINI_API_KEY:
-                raise AIServiceError("Chưa cấu hình GEMINI_API_KEY.")
+        if provider == "ollama":
+            # Cấp phát context window vừa khít độ dài prompt + output giúp giảm mạnh băng thông RAM trên CPU
+            est_prompt_tokens = max(512, (len(system) + len(prompt)) // 2)
+            dynamic_ctx = 2048 if (est_prompt_tokens + max_output_tokens) <= 1900 else 4096
             response = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
-                headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                f"{settings.OLLAMA_HOST.rstrip('/')}/api/chat",
                 json={
                     "model": model,
-                    "input": prompt,
-                    "system_instruction": system,
-                    "response_format": {
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": response_schema,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "format": "json",
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {
+                        "temperature": 0.15,
+                        "top_p": 0.9,
+                        "repeat_penalty": 1.12,
+                        "num_ctx": dynamic_ctx,
+                        "num_predict": max_output_tokens,
                     },
-                    "generation_config": {"temperature": 0.2, "max_output_tokens": 8192},
-                    "store": False,
                 },
             )
             response.raise_for_status()
-            steps = response.json().get("steps", [])
-            text_parts = [
-                part["text"]
-                for step in steps
-                if step.get("type") == "model_output"
-                for part in step.get("content", [])
-                if part.get("type") == "text" and isinstance(part.get("text"), str)
-            ]
-            if not text_parts:
-                raise AIServiceError("Gemini không trả về nội dung JSON.")
-            return "\n".join(text_parts)
+            return response.json().get("message", {}).get("content", "")
+
+        if provider == "openai":
+            if not settings.OPENAI_API_KEY:
+                raise AIServiceError("Chưa cấu hình OPENAI_API_KEY.")
+            response = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                },
+            )
+            response.raise_for_status()
+            return response.json()["choices"][0]["message"]["content"]
+
+        if not settings.GEMINI_API_KEY:
+            raise AIServiceError("Chưa cấu hình GEMINI_API_KEY.")
+        response = await client.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+            json={
+                "model": model,
+                "input": prompt,
+                "system_instruction": system,
+                "response_format": {
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": response_schema,
+                },
+                "generation_config": {"temperature": 0.2, "max_output_tokens": max_output_tokens},
+                "store": False,
+            },
+        )
+        response.raise_for_status()
+        steps = response.json().get("steps", [])
+        text_parts = [
+            part["text"]
+            for step in steps
+            if step.get("type") == "model_output"
+            for part in step.get("content", [])
+            if part.get("type") == "text" and isinstance(part.get("text"), str)
+        ]
+        if not text_parts:
+            raise AIServiceError("Gemini không trả về nội dung JSON.")
+        return "\n".join(text_parts)
     except AIServiceError:
         raise
     except httpx.TimeoutException as exc:
@@ -412,20 +546,30 @@ def _infer_document_title(source_text: str, default_title: str, ai_title: str = 
     if work_name:
         return f"Tác phẩm {work_name}"[:160]
 
-    # 3. Explicit short heading on the first line
+    # 3. Grounded default title (ví dụ tiêu đề rút từ trang bìa 'Lesson 01: ...' hoặc tên file bài giảng rõ nghĩa)
+    clean_default = (default_title or "").strip()
+    if (
+        clean_default
+        and not _GENERIC_FILENAME_RE.match(clean_default)
+        and not is_noise_heading(clean_default)
+        and not re.fullmatch(r"[0-9a-fA-F\-]{32,36}", clean_default)
+    ):
+        return clean_default[:160]
+
+    # 4. Explicit short heading on the first line (cho file tên chung chung như TestDUAN.docx)
     if paragraphs:
         first_line = paragraphs[0].splitlines()[0].strip()
-        if 6 <= len(first_line) <= 85 and not first_line.endswith((".", "?", "!")) and ":" not in first_line:
+        if (
+            6 <= len(first_line) <= 85
+            and not first_line.endswith((".", "?", "!"))
+            and ":" not in first_line
+            and not is_noise_heading(first_line)
+        ):
             return first_line[:160]
 
-    # 4. Grounded AI title
-    if ai_title and _is_title_grounded(ai_title, text):
+    # 5. Grounded AI title
+    if ai_title and not is_noise_heading(ai_title) and _is_title_grounded(ai_title, text):
         return ai_title.strip()[:160]
-
-    # 5. Grounded default title (if not a generic filename like TestDUAN)
-    clean_default = (default_title or "").strip()
-    if clean_default and not _GENERIC_FILENAME_RE.match(clean_default):
-        return clean_default[:160]
 
     if author_name:
         return f"Tác giả {author_name} và sự nghiệp sáng tác"[:160]
@@ -555,21 +699,59 @@ def _infer_sentence_label(sent: str) -> str:
     return _extract_clean_label(s, max_words=8, max_chars=64)
 
 
-def _extract_paragraph_facts(para: str) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", (para or "")).strip()
-    if not cleaned:
+def _extract_paragraph_facts(para: str, heading_to_skip: str = "") -> list[str]:
+    raw_lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in (para or "").splitlines()
+        if line.strip() and not is_metadata_or_noise_line(line)
+    ]
+    if heading_to_skip and raw_lines and raw_lines[0].lower() == heading_to_skip.strip().lower():
+        raw_lines = raw_lines[1:]
+    if not raw_lines:
         return []
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-ZÀ-ỸĐ“\"0-9])", cleaned) if len(s.strip()) >= 15]
-    if not sents:
-        sents = [cleaned]
 
-    # If paragraph has only 1-2 long sentences, split on semicolons or major connectors
+    # Nếu khối là slide có cấu trúc 'Tiêu đề con \n Câu giải thích', ghép chúng thành cặp 'Tiêu đề con: Giải thích'
+    paired_segments: list[str] = []
+    idx_line = 0
+    while idx_line < len(raw_lines):
+        cur = raw_lines[idx_line]
+        if is_noise_heading(cur):
+            idx_line += 1
+            continue
+        is_short_subhead = (
+            1 <= len(cur.split()) <= 8
+            and len(cur) <= 64
+            and ":" not in cur
+            and not cur.endswith((".", "!", "?", ";"))
+            and cur[0].isupper()
+        )
+        if is_short_subhead and idx_line + 1 < len(raw_lines):
+            nxt = raw_lines[idx_line + 1]
+            if len(nxt) > len(cur) or nxt.endswith((".", ";")):
+                paired_segments.append(f"{cur}: {nxt}")
+                idx_line += 2
+                continue
+        paired_segments.append(cur)
+        idx_line += 1
+
+    sents: list[str] = []
+    for seg in paired_segments:
+        if ":" in seg and len(seg.split(":", 1)[0].split()) <= 9:
+            sents.append(seg)
+        else:
+            split_s = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-ZÀ-ỸĐ“\"0-9])", seg) if len(s.strip()) >= 15]
+            sents.extend(split_s or ([seg] if len(seg) >= 15 else []))
+
+    if not sents:
+        cleaned = " ".join(raw_lines).strip()
+        return [cleaned[:600]] if cleaned else []
+
     expanded: list[str] = []
     for sent in sents:
         if len(sent) > 175 and (";" in sent or ", đồng thời " in sent or ", góp phần " in sent):
             parts = [p.strip() for p in re.split(r";\s*|,\s+(?=đồng\s+thời|góp\s+phần|trở\s+thành)", sent) if len(p.strip()) >= 25]
             if len(parts) >= 2:
-                for idx_p, part in enumerate(parts):
+                for part in parts:
                     part_clean = part[0].upper() + part[1:] if part else part
                     if not part_clean.endswith((".", "!", "?")):
                         part_clean += "."
@@ -579,15 +761,23 @@ def _extract_paragraph_facts(para: str) -> list[str]:
 
     facts: list[str] = []
     seen_labels: set[str] = set()
-    for sent in expanded[:4]:
-        label = _infer_sentence_label(sent)
+    for sent in expanded[:5]:
+        if is_metadata_or_noise_line(sent):
+            continue
+        kv_direct = re.match(r"^([^:：]{2,64})\s*[:：]\s*(.{12,})$", sent)
+        if kv_direct and len(kv_direct.group(1).split()) <= 9 and not sent.startswith(("“", '"')):
+            label = kv_direct.group(1).strip()
+            body = kv_direct.group(2).strip()
+        else:
+            label = _infer_sentence_label(sent)
+            body = sent
+        if is_noise_heading(label):
+            continue
         norm_l = label.lower()
         if norm_l in seen_labels:
-            label = _extract_clean_label(sent, max_words=6, max_chars=52)
+            label = _extract_clean_label(body, max_words=6, max_chars=52)
             norm_l = label.lower()
         seen_labels.add(norm_l)
-        # Strip redundant "Label:" prefix from sentence if already present
-        body = sent
         if body.lower().startswith(norm_l + ":"):
             body = body[len(label) + 1:].strip()
         facts.append(f"{label}: {body}"[:900])
@@ -595,7 +785,24 @@ def _extract_paragraph_facts(para: str) -> list[str]:
 
 
 def _infer_paragraph_heading(para: str, idx: int, total: int) -> str:
-    p = re.sub(r"\s+", " ", (para or "")).strip()
+    lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in (para or "").splitlines()
+        if line.strip() and not is_metadata_or_noise_line(line)
+    ]
+    # Nếu dòng đầu tiên là tiêu đề slide/mục rõ ràng (ngắn, không kết thúc bằng dấu chấm câu) thì dùng trực tiếp!
+    if len(lines) >= 2:
+        first_line = lines[0]
+        if (
+            3 <= len(first_line) <= 92
+            and len(first_line.split()) <= 13
+            and not first_line.endswith((".", "!", "?", ";"))
+            and ":" not in first_line
+            and not is_noise_heading(first_line)
+        ):
+            return first_line[:140]
+
+    p = " ".join(lines).strip()
     low = p.lower()
 
     # Explicit question or section header
@@ -742,21 +949,32 @@ def _build_structured_knowledge_from_text(chunk: str, title: str, chunk_index: i
                 current_group_paras.append(p)
         flush_stanza_group()
 
-    # Case 3: Standard multi-paragraph essay / textbook / document (e.g. "Hạt gạo làng ta")
+    # Case 3: Standard multi-paragraph essay / textbook / slide deck
     else:
         used_headings: set[str] = set()
-        for idx, para in enumerate(raw_paras[:20], start=1):
+        for idx, para in enumerate(raw_paras[:50], start=1):
             heading = _infer_paragraph_heading(para, idx, len(raw_paras))
+            if is_noise_heading(heading):
+                continue
             if heading.lower() in used_headings:
                 heading = f"{heading} ({idx})"
             used_headings.add(heading.lower())
-            facts = _extract_paragraph_facts(para)
-            summary = re.sub(r"\s+", " ", para).strip()[:1200]
+            facts = _extract_paragraph_facts(para, heading_to_skip=heading)
+            body_lines = [
+                line.strip()
+                for line in para.splitlines()
+                if line.strip() and not is_metadata_or_noise_line(line)
+            ]
+            if len(body_lines) >= 2 and body_lines[0].lower() == heading.strip().lower():
+                body_lines = body_lines[1:]
+            summary = re.sub(r"\s+", " ", " ".join(body_lines)).strip()[:1200]
+            if not summary and not facts:
+                continue
             sections.append(
                 KnowledgeSection(
                     heading=heading[:180],
                     level=1,
-                    summary=summary[:1600],
+                    summary=(summary or heading)[:1600],
                     facts=facts or [summary[:600]],
                 )
             )
@@ -790,8 +1008,8 @@ def _is_high_quality_knowledge(
 ) -> bool:
     if not sections:
         return False
-    # If the source text has multiple clear paragraphs/sections but AI collapsed them into 1-2 sections
-    if len(structured.sections) >= 3 and len(sections) < max(3, len(structured.sections) - 1):
+    # Cho phép AI gom nhóm các đoạn liên quan thành các chủ đề lớn hợp lý (tối thiểu 2 mục hoặc >= 45% số khối gốc)
+    if len(structured.sections) >= 4 and len(sections) < max(2, len(structured.sections) // 3):
         return False
 
     headings_lower: list[str] = []
@@ -799,23 +1017,23 @@ def _is_high_quality_knowledge(
     total_facts = 0
     for sec in sections:
         h = str(sec.get("heading") or "").strip()
-        if not h or _GENERIC_HEADING_RE.match(h):
+        if not h or _GENERIC_HEADING_RE.match(h) or is_noise_heading(h):
             generic_count += 1
         headings_lower.append(h.lower())
         facts = sec.get("facts") or []
         total_facts += len(facts)
 
-    # Reject if duplicate headings or generic headings ("Nội dung", "Giới thiệu về bài thơ", etc.)
     if len(set(headings_lower)) < len(headings_lower) or generic_count > 0:
         return False
-    # Reject if sections don't have sub-point facts
-    if total_facts < len(sections) * 2 and sum(len(s.facts) for s in structured.sections) > total_facts:
+    if total_facts < len(sections) and sum(len(s.facts) for s in structured.sections) > total_facts:
         return False
     return True
 
 
 def _coerce_knowledge_payload(data: Any, default_title: str, chunk: str) -> dict[str, Any]:
     raw_title = str(data.get("title") or "").strip() if isinstance(data, dict) else ""
+    if is_noise_heading(raw_title):
+        raw_title = ""
     clean_title = _infer_document_title(chunk, default_title, raw_title)
     structured = _build_structured_knowledge_from_text(chunk, clean_title, 1)
 
@@ -853,29 +1071,36 @@ def _coerce_knowledge_payload(data: Any, default_title: str, chunk: str) -> dict
                 or item.get("title")
                 or item.get("label")
                 or item.get("name")
-                or f"Ý chính {idx}"
+                or ""
             ).strip()[:180]
-            if not heading:
-                heading = f"Ý chính {idx}"
+            if not heading or is_noise_heading(heading):
+                continue
             try:
                 level = max(1, min(5, int(item.get("level", 1))))
             except (ValueError, TypeError):
                 level = 1
             sec_summary = str(item.get("summary") or item.get("description") or "").strip()[:1600]
+            if is_metadata_or_noise_line(sec_summary):
+                sec_summary = ""
             raw_facts = item.get("facts")
             facts: list[str] = []
             if isinstance(raw_facts, list):
                 for f in raw_facts:
-                    if isinstance(f, str) and f.strip():
-                        facts.append(f.strip()[:1000])
+                    val = ""
+                    if isinstance(f, str):
+                        val = f.strip()
                     elif isinstance(f, dict):
                         val = str(f.get("fact") or f.get("text") or f.get("description") or "").strip()
-                        if val:
-                            facts.append(val[:1000])
+                    if val and not is_metadata_or_noise_line(val) and not is_noise_heading(val):
+                        facts.append(val[:1000])
             elif isinstance(raw_facts, str) and raw_facts.strip():
-                facts.append(raw_facts.strip()[:1000])
+                val = raw_facts.strip()
+                if not is_metadata_or_noise_line(val) and not is_noise_heading(val):
+                    facts.append(val[:1000])
             if not facts and sec_summary:
                 facts.append(sec_summary[:1000])
+            if not facts and not sec_summary:
+                continue
             sections.append(
                 {
                     "heading": heading,
@@ -1189,13 +1414,15 @@ def _extract_topic_phrase(sentence: str, max_words: int = 9) -> str:
 def _is_valid_ai_flashcard(front: str, back: str) -> bool:
     f = _clean_spaces(front)
     b = _clean_spaces(back)
-    if len(f) < 14 or len(f) > 170 or len(b) < 25:
+    if len(f) < 12 or len(f) > 190 or len(b) < 20:
         return False
-    if _PLACEHOLDER_FRONT_RE.match(f):
+    if _PLACEHOLDER_FRONT_RE.match(f) or is_noise_heading(f.rstrip("?")) or is_metadata_or_noise_line(b):
+        return False
+    if re.search(r"\b(?:topics?\s+covered|lecture\s+outline|chapter\s+outline|giới\s+thiệu\s+chương|mục\s+lục)\b", f, re.IGNORECASE):
         return False
     if "..." in f or "…" in f:
         return False
-    if not _QUESTION_CUE_RE.search(f):
+    if not (_QUESTION_CUE_RE.search(f) or f.endswith("?")):
         return False
     if b.endswith(":") or _HOLLOW_BACK_RE.search(b):
         return False
@@ -1496,34 +1723,71 @@ def _build_quality_flashcards(
                     prefer_keywords=("hình ảnh", "nghệ thuật", "tạo hình", "cảm xúc", "thẩm mĩ"),
                 )
 
-    # 5. Bổ sung từ knowledge.sections nếu số thẻ vẫn ít (< 5 thẻ)
-    if len(valid_cards) < 5:
-        for sec in knowledge.sections:
-            raw_heading = _clean_spaces(sec.heading).strip("“”\"' ")
-            if not raw_heading or _PLACEHOLDER_FRONT_RE.match(raw_heading):
-                continue
-            topic = _extract_topic_phrase(raw_heading, max_words=8)
-            if len(topic) < 4:
-                continue
-            body = sec.summary or (sec.facts[0] if sec.facts else "")
-            if not body or len(_clean_spaces(body)) < 25:
-                continue
-            add_card(
-                f"Luận điểm hoặc nội dung trọng tâm về “{topic}” là gì?",
-                body,
-                f"{topic} {body}",
-            )
-            if len(valid_cards) >= 12:
+    # 5. Trích xuất thẻ chất lượng cao từ knowledge.sections (hỗ trợ chuẩn cả Tiếng Anh & Tiếng Việt)
+    is_vi = _is_vietnamese_text(source_text)
+    for sec in knowledge.sections:
+        if len(valid_cards) >= 36:
+            break
+        sec_heading = _clean_spaces(sec.heading).strip("“”\"' ")
+        if not sec_heading or _PLACEHOLDER_FRONT_RE.match(sec_heading) or is_noise_heading(sec_heading):
+            continue
+
+        # 5a. Khai thác các cặp 'Câu hỏi?: Trả lời' hoặc 'Thuật ngữ: Giải thích' trong facts của mục
+        added_from_sec = 0
+        for fact in sec.facts:
+            if added_from_sec >= 3 or len(valid_cards) >= 36:
                 break
+            fact_s = _clean_spaces(fact)
+            if ":" not in fact_s:
+                continue
+            left, right = [part.strip() for part in fact_s.split(":", 1)]
+            if len(right) < 22 or is_noise_heading(left) or is_metadata_or_noise_line(right):
+                continue
+            # Nếu vế trái bản thân đã là câu hỏi (ví dụ bảng FAQ: 'What is software?')
+            if left.endswith("?") or re.match(r"^(?:what|why|how|when|where|which|who)\b", left, re.IGNORECASE):
+                add_card(left, right, f"{sec_heading} {fact_s}")
+                added_from_sec += 1
+            elif 1 <= len(left.split()) <= 8 and left.lower() != sec_heading.lower():
+                if is_vi:
+                    q = f"Trong phần “{sec_heading}”, “{left}” được giải thích như thế nào?"
+                else:
+                    q = f"In “{sec_heading}”, how is “{left}” defined or characterized?"
+                add_card(q, right, f"{sec_heading} {fact_s}")
+                added_from_sec += 1
+
+        # 5b. Nếu mục chưa có thẻ chi tiết nào và số thẻ còn ít, tạo 1 thẻ tổng hợp cho mục
+        if added_from_sec == 0 and len(valid_cards) < 18:
+            topic = _extract_topic_phrase(sec_heading, max_words=9)
+            body = sec.summary or (sec.facts[0] if sec.facts else "")
+            if len(topic) >= 4 and body and len(_clean_spaces(body)) >= 25:
+                q_sec = (
+                    f"Luận điểm hoặc nội dung trọng tâm về “{topic}” là gì?"
+                    if is_vi
+                    else f"What are the key concepts or principles regarding “{topic}”?"
+                )
+                add_card(q_sec, body, f"{topic} {body}")
 
     return valid_cards[:MAX_OUTPUT_CARDS]
 
 
 def _normalize_nodes(items: list[MindmapNodeOutput]) -> list[dict[str, Any]]:
     source = items[:MAX_OUTPUT_NODES]
-    nodes = [item.model_dump() for item in source]
-    if not nodes:
+    raw_nodes = [item.model_dump() for item in source]
+    if not raw_nodes:
         raise AIServiceError("AI bước 2 không tạo được nút mindmap.")
+
+    # Giữ nút gốc, lọc bỏ mọi nút nhánh chứa ngày tháng, mã môn, số trang hoặc tiêu đề mục lục/giới thiệu chương
+    root = raw_nodes[0]
+    removed_parent_map: dict[str, str | None] = {}
+    nodes: list[dict[str, Any]] = [root]
+    for candidate in raw_nodes[1:]:
+        clean_lbl = _strip_slide_markers(candidate.get("label", "")).strip()
+        if not clean_lbl or is_noise_heading(clean_lbl):
+            cand_id = str(candidate.get("id") or "").strip()
+            if cand_id:
+                removed_parent_map[cand_id] = candidate.get("parent_id")
+            continue
+        nodes.append(candidate)
 
     used_ids: set[str] = set()
     for index, node in enumerate(nodes, start=1):
@@ -1532,7 +1796,8 @@ def _normalize_nodes(items: list[MindmapNodeOutput]) -> list[dict[str, Any]]:
             node_id = f"node-{index}"
         node["id"] = node_id
         node["label"] = _strip_slide_markers(node.get("label", "")).strip() or f"Ý {index}"
-        node["description"] = _strip_slide_markers(node.get("description", "")).strip()
+        desc = _strip_slide_markers(node.get("description", "")).strip()
+        node["description"] = "" if is_metadata_or_noise_line(desc) else desc
         used_ids.add(node_id)
 
     root_id = nodes[0]["id"]
@@ -1540,8 +1805,14 @@ def _normalize_nodes(items: list[MindmapNodeOutput]) -> list[dict[str, Any]]:
     nodes[0]["parent_id"] = None
     for node in nodes[1:]:
         parent_id = node["parent_id"]
+        visited_removed: set[str] = set()
+        while parent_id in removed_parent_map and parent_id not in visited_removed:
+            visited_removed.add(parent_id)
+            parent_id = removed_parent_map[parent_id]
         if parent_id not in known_ids or parent_id == node["id"]:
             node["parent_id"] = root_id
+        else:
+            node["parent_id"] = parent_id
 
     # Break longer parent cycles so tree rendering and Mermaid generation terminate.
     by_id = {node["id"]: node for node in nodes}

@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse
 from pydantic import ValidationError
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import get_current_user
 from app.api.dependencies import validate_request_origin
@@ -181,7 +182,7 @@ async def save_generated_document(
         ) from exc
 
     try:
-        extracted_text, page_count = extract_text_from_bytes(file_type, content)
+        extracted_text, page_count = await run_in_threadpool(extract_text_from_bytes, file_type, content)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

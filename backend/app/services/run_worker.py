@@ -18,7 +18,7 @@ from app.services.mindmap_generator import generate_mindmap_result, persist_mind
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 25
-POLL_SECONDS = 2
+POLL_SECONDS = 0.5
 
 
 @dataclass(frozen=True)

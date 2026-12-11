@@ -120,23 +120,6 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
   const [ankiLoading, setAnkiLoading] = useState(false);
   const [ankiError, setAnkiError] = useState<string | null>(null);
 
-  const generate = useCallback(async (selectedMode: GenerationMode = genMode) => {
-    if (!document) return;
-    setGenMode(selectedMode);
-    setStatus('loading');
-    setResult(null);
-    setRun(null);
-    setError(null);
-    try {
-      const started = await mindmapApi.start(document.id, selectedMode);
-      setRun(started);
-    } catch (err: unknown) {
-      const e = err as { displayMessage?: string };
-      setError(e.displayMessage ?? 'Có lỗi xảy ra khi sinh mindmap');
-      setStatus('error');
-    }
-  }, [document, genMode]);
-
   const applyRun = useCallback((latest: ProcessingRun) => {
     setRun(latest);
     setGenMode(latest.mode);
@@ -154,6 +137,23 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
       setStatus('loading');
     }
   }, []);
+
+  const generate = useCallback(async (selectedMode: GenerationMode = genMode) => {
+    if (!document) return;
+    setGenMode(selectedMode);
+    setStatus('loading');
+    setResult(null);
+    setRun(null);
+    setError(null);
+    try {
+      const started = await mindmapApi.start(document.id, selectedMode);
+      applyRun(started);
+    } catch (err: unknown) {
+      const e = err as { displayMessage?: string };
+      setError(e.displayMessage ?? 'Có lỗi xảy ra khi sinh mindmap');
+      setStatus('error');
+    }
+  }, [document, genMode, applyRun]);
 
   // Khôi phục tác vụ mới nhất khi mở lại hộp thoại, kể cả sau khi tải lại trang.
   useEffect(() => {
@@ -191,7 +191,7 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
       mindmapApi.getRun(run.id)
         .then((latest) => { if (!cancelled) applyRun(latest); })
         .catch(() => { /* Lỗi mạng tạm thời: giữ trạng thái hiện tại và poll lần tiếp theo. */ });
-    }, 1500);
+    }, 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -318,10 +318,10 @@ export function MindmapDialog({ document, open, onClose }: MindmapDialogProps) {
                   >
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-sm font-semibold text-brand-300">📑 Theo bố cục tài liệu</span>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300">Nhanh · không tóm ý</span>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300">100% Thuật toán · Tức thì</span>
                     </div>
                     <p className="text-xs text-slate-400 leading-relaxed">
-                      Bám theo Heading, bullet và định nghĩa có sẵn. Phù hợp tài liệu có mục lục rõ; văn xuôi hoặc thơ có thể thành sơ đồ phẳng và thẻ hỏi đáp đơn giản.
+                      Dựng cây 100% bằng thuật toán phân tích cấu trúc (Heading, Slide, Bullet đa cấp, Bảng, định nghĩa) kết hợp thống kê TF-IDF. Không gọi AI, tốc độ tức thì.
                     </p>
                   </div>
 

@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from app.models.document import Document
 from app.models.flashcard import Flashcard
@@ -28,13 +29,15 @@ async def generate_mindmap_result(
     else:
         if on_progress is not None:
             await on_progress("engine", 45)
-        result = engine_generate(
+        result = await run_in_threadpool(
+            engine_generate,
             {"extracted_text": extracted_text, "original_filename": original_filename},
-            title=title,
+            title,
         )
+        effective_title = result.get("title") or title
         result["backend"] = "structure_engine"
-        result["model"] = "Bóc tách cấu trúc mục lục (Heading & Bullet points)"
-        result["mermaid"] = build_mermaid(title, result["mindmap"].get("nodes", []))
+        result["model"] = "Thuật toán phân tích bố cục & TF-IDF (100% Thuật toán, không dùng AI)"
+        result["mermaid"] = build_mermaid(effective_title, result["mindmap"].get("nodes", []))
 
     result["reactflow"] = _mindmap_to_reactflow(result.get("mindmap", {}))
     return result

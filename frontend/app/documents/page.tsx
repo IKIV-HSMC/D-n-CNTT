@@ -17,7 +17,7 @@ import { cn } from '@/lib/utils';
 import { useAuth } from '@/components/auth/AuthProvider';
 
 const MAX_CONCURRENT_UPLOADS = 3;
-const POLL_INTERVAL_MS = 3_000;
+const POLL_INTERVAL_MS = 1_200;
 const DEFAULT_FILTERS: DocumentFilters = { search: '', status: '', file_type: '', subject_id: '', page: 1 };
 
 export default function DocumentsPage() {

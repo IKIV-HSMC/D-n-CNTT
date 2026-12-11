@@ -19,6 +19,8 @@ class FlashcardSave(BaseModel):
     front: str = Field(min_length=1, max_length=1000)
     back: str = Field(min_length=1, max_length=2000)
     node_id: str | None = Field(default=None, max_length=80)
+    distractors: list[str] = Field(default_factory=list, max_length=6)
+    kind: str | None = Field(default=None, max_length=40)
 
 
 class GeneratedMindmapSave(BaseModel):
